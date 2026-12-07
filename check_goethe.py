@@ -1,25 +1,19 @@
 import os
 import re
+import time
+import hashlib
 import requests
 from playwright.sync_api import sync_playwright
 
+# د هند د ګویته انستیتیوت د A1 ازموینې پاڼه (کلکته / هند)
 URL = "https://www.goethe.de/ins/in/en/sta/kol/prf/gzsd1.cfm"
-STATE_FILE = ".last_kolkata_url"
+CITIES = ["Kolkata", "Calcutta", "New Delhi", "Delhi", "Mumbai", "Chennai", "Bengaluru", "Bangalore", "Pune", "Hyderabad"]
+KEYWORDS = ["book now", "book", "register", "anmeldung", "available", "registration open"]
+STATE_FILE = ".last_india_alert_hash"
 
+# ستاسو د تلګرام معلومات (که په GitHub Secrets کې نه وي، له دې ځایه یې اخلي)
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or "8688494134:AAEFObEX1p4syZwUBPVe-iG5GXkWDj311CA"
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID") or "8295417969"
-
-BUTTON_WORDS = [
-    "book",
-    "book now",
-    "register",
-    "registration",
-    "anmeldung",
-    "anmelden",
-    "apply",
-    "select",
-    "available",
-]
 
 
 def send_telegram(message: str) -> None:
@@ -27,165 +21,132 @@ def send_telegram(message: str) -> None:
     try:
         resp = requests.post(
             api_url,
-            json={
-                "chat_id": CHAT_ID,
-                "text": message,
-                "disable_web_page_preview": False,
-            },
-            timeout=25,
+            json={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": False},
+            timeout=20,
         )
         resp.raise_for_status()
-        print("پیغام په بریالیتوب تلګرام ته ولیږل شو.")
+        print("پیغام تلګرام ته ولیږل شو.")
     except Exception as e:
         print(f"تلګرام ته د لیږلو تېروتنه: {e}")
 
 
-def load_last_url() -> str:
+def load_last_hash() -> str:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             return f.read().strip()
     return ""
 
 
-def save_last_url(opened_url: str) -> None:
+def save_last_hash(digest: str) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(opened_url)
+        f.write(digest)
 
 
-def find_and_click_a1_button(context, page) -> tuple[str, str]:
-    """
-    په پاڼه کې د A1 اړوند Book / Register / Anmeldung تڼۍ یا لینک پیدا کوي،
-    کلیک پرې کوي، او د خلاص شوي براوزر لینک راوړي.
-    """
-    locators = page.locator("a, button, input[type='submit'], input[type='button'], [role='button']")
-    total = locators.count()
-    print(f"په پاڼه کې ټولې تعاملي تڼۍ/لینکونه: {total}")
+def check_once(page) -> bool:
+    page.goto(URL, wait_until="networkidle")
+    page.wait_for_timeout(4000)
 
-    for i in range(total):
-        el = locators.nth(i)
-        try:
-            if not el.is_visible():
-                continue
+    body_text = page.inner_text("body")
+    lines = [line.strip() for line in body_text.splitlines() if line.strip()]
 
-            raw_text = (
-                el.inner_text()
-                or el.get_attribute("value")
-                or el.get_attribute("aria-label")
-                or el.get_attribute("title")
-                or ""
-            )
-            text = re.sub(r"\s+", " ", raw_text).strip()
-            href = (el.get_attribute("href") or "").strip()
+    interactive_items = page.eval_on_selector_all(
+        "a, button, input[type='submit'], [role='button']",
+        """els => els.map(el => ({
+            text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim(),
+            href: el.href || ''
+        }))""",
+    )
 
-            low_text = text.lower()
-            low_href = href.lower()
+    matched_cities = []
+    matched_signals = []
+    booking_links = []
 
-            # د ژبې کورسونو اړوند لینکونه مه اخله
-            if "course" in low_text or "kurs" in low_text or "/kurse/" in low_href or "/spr/" in low_href and "prf" not in low_href:
-                continue
+    for city in CITIES:
+        city_lines = [ln for ln in lines if re.search(rf"\b{re.escape(city)}\b", ln, re.I)]
+        relevant_lines = [
+            ln for ln in city_lines
+            if "course" not in ln.lower() and "kurs" not in ln.lower()
+        ]
+        if relevant_lines:
+            matched_cities.append(city)
+            for ln in relevant_lines:
+                low = ln.lower()
+                if any(kw in low for kw in KEYWORDS):
+                    matched_signals.append(f"{city}: {ln}")
 
-            matches_word = any(w in low_text for w in BUTTON_WORDS)
-            matches_href = any(k in low_href for k in ["anmeldung", "book", "register", "my.goethe.de", "shop"])
+    for item in interactive_items:
+        t_low = item["text"].lower()
+        h_low = item["href"].lower()
+        if any(kw in t_low for kw in KEYWORDS) or "anmeldung" in h_low or "book" in h_low or "register" in h_low:
+            if item["text"]:
+                matched_signals.append(f"Button/Link: {item['text']}")
+            if item["href"] and item["href"].startswith("http"):
+                booking_links.append(item["href"])
 
-            if not (matches_word or matches_href):
-                continue
+    if not matched_signals and not booking_links:
+        print("په هند کې تر اوسه د A1 نوم لیکنې فعاله تڼۍ یا نښه ونه موندل شوه.")
+        return False
 
-            print(f"نوماند تڼۍ وموندل شوه -> متن: '{text}' | href: '{href}'")
+    unique_signals = sorted(set(matched_signals))
+    unique_links = sorted(set(booking_links))
+    direct_link = unique_links[0] if unique_links else URL
 
-            # هڅه کوو چې تڼۍ کلیک کړو او وګورو چې کوم نوی لینک خلاصېږي
-            before_url = page.url
+    cities_str = ", ".join(sorted(set(matched_cities))) if matched_cities else "Kolkata (India)"
+    details_str = " | ".join(unique_signals[:5]) if unique_signals else "Booking indicator detected"
 
-            # که نوی ټب/پنجره خلاصېږي
-            try:
-                with context.expect_page(timeout=8000) as popup_info:
-                    el.scroll_into_view_if_needed(timeout=5000)
-                    el.click(timeout=7000)
-                popup_page = popup_info.value
-                popup_page.wait_for_load_state("domcontentloaded", timeout=20000)
-                popup_page.wait_for_timeout(2000)
-                opened_url = popup_page.url
-                popup_page.close()
-                if opened_url:
-                    return opened_url, text or href or "Booking Button"
-            except Exception:
-                pass
+    fingerprint_source = f"{cities_str}||{details_str}||{direct_link}"
+    current_hash = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
 
-            # که په همدې پاڼه کې نوی URL ته ځي
-            try:
-                page.wait_for_timeout(3500)
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-            except Exception:
-                pass
+    if current_hash == load_last_hash():
+        print("دا خبرتیا مخکې لیږل شوې ده؛ بدلون نشته.")
+        return True
 
-            after_url = page.url
-            if after_url and after_url != before_url:
-                return after_url, text or href or "Booking Button"
+    alert_message = (
+        "🚨 GOETHE A1 EXAM BOOKING AVAILABLE!\n\n"
+        "Exam: Goethe-Zertifikat A1\n"
+        "Country: India\n"
+        f"City: {cities_str}\n"
+        f"Exam Date: Check Official Link ({details_str})\n"
+        "Registration Status: OPEN\n"
+        "Available Seats: Confirm on official page\n\n"
+        "DIRECT BOOKING LINK:\n"
+        f"{direct_link}\n\n"
+        "ACTION REQUIRED:\n"
+        "Open the booking link immediately and register for your A1 examination."
+    )
 
-            # که کلیک URL بدل نه کړ خو مستقیم بهرنی href موجود و
-            if href.startswith("http"):
-                return href, text or href or "Booking Button"
-
-        except Exception as e:
-            print(f"د عنصر {i} د کتنې پر مهال تېروتنه: {e}")
-            continue
-
-    return "", ""
+    send_telegram(alert_message)
+    save_last_hash(current_hash)
+    return True
 
 
 def main() -> None:
-    print("د کلکتې (Kolkata) Goethe A1 پاڼې څارنه پیل شوه...")
+    # که لومړی ځل په لاسي ډول چالان شي، یو د ازموینې پیغام درته لیږي
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        send_telegram("✅ د هند لپاره د ګویته A1 څارونکی سیسټم په بریالیتوب فعال شو! اوس پاڼه څاري.")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-            viewport={"width": 1366, "height": 768},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         )
         page = context.new_page()
         page.set_default_timeout(45000)
 
-        try:
-            page.goto(URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(5000)
+        # په هر ۱۵ دقیقو کې دننه ۶ ځله (هر ۲ دقیقې وروسته) پاڼه ګوري ترڅو دوامداره وي
+        for attempt in range(6):
+            try:
+                print(f"کتنه شمېره {attempt + 1}...")
+                found = check_once(page)
+                if found:
+                    break
+            except Exception as e:
+                print(f"تېروتنه (بیا هڅه به وشي): {e}")
 
-            # که د کوکیز (Cookies) تڼۍ راغلې وي، هڅه کوو بنده یې کړو
-            for cookie_btn_text in ["Accept", "Agree", "OK", "Zustimmen", "Allow all"]:
-                btn = page.get_by_role("button", name=re.compile(cookie_btn_text, re.I))
-                if btn.count() > 0 and btn.first.is_visible():
-                    try:
-                        btn.first.click(timeout=3000)
-                        page.wait_for_timeout(1500)
-                        break
-                    except Exception:
-                        pass
+            if attempt < 5:
+                time.sleep(120)  # ۲ دقیقې انتظار
 
-            opened_url, button_label = find_and_click_a1_button(context, page)
-
-            if not opened_url:
-                print("په کلکته کې د A1 لپاره کومه فعاله Book/Register تڼۍ یا نوی لینک ونه موندل شو.")
-                browser.close()
-                return
-
-            print(f"خلاص شوی لینک وموندل شو: {opened_url}")
-
-            msg = (
-                "🚨 KOLKATA GOETHE A1 BOOKING LINK!\n\n"
-                "Exam: Goethe-Zertifikat A1\n"
-                "City: Kolkata (India)\n"
-                f"Clicked Button: {button_label}\n\n"
-                "OPENED BROWSER LINK:\n"
-                f"{opened_url}\n\n"
-                "ACTION REQUIRED:\n"
-                "په پورتني لینک کلیک وکړئ او خپل معلومات پکې ولیکئ."
-            )
-
-            send_telegram(msg)
-            save_last_url(opened_url)
-
-        except Exception as e:
-            print(f"اصلي تېروتنه: {e}")
-        finally:
-            browser.close()
+        browser.close()
 
 
 if __name__ == "__main__":
